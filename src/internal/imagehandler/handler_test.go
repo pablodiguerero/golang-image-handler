@@ -247,7 +247,7 @@ func TestCacheKeyChangesForSameSizeAndRestoredMtime(t *testing.T) {
 		t.Fatal(err)
 	}
 	spec := requestSpec{sourceRelative: "source.jpg", operation: "fit", width: 100, height: 100, quality: 80}
-	if cacheKey(spec, formatJPEG, first, 80_000_000, 50<<20) == cacheKey(spec, formatJPEG, second, 80_000_000, 50<<20) {
+	if cacheKey(spec, formatJPEG, first, 80_000_000, 50<<20, defaultAVIFQualityFactor) == cacheKey(spec, formatJPEG, second, 80_000_000, 50<<20, defaultAVIFQualityFactor) {
 		t.Fatal("same-size source update with restored mtime did not change cache key")
 	}
 }
@@ -255,7 +255,7 @@ func TestCacheKeyChangesForSameSizeAndRestoredMtime(t *testing.T) {
 func TestOriginalCacheKeyIncludesPixelLimit(t *testing.T) {
 	info := testFileInfo{sys: testStat{Dev: 1, Ino: 2, Ctim: 3}}
 	spec := requestSpec{sourceRelative: "source.jpg", operation: "original", quality: 100}
-	if cacheKey(spec, formatJPEG, info, 10, 50<<20) == cacheKey(spec, formatJPEG, info, 20, 50<<20) {
+	if cacheKey(spec, formatJPEG, info, 10, 50<<20, defaultAVIFQualityFactor) == cacheKey(spec, formatJPEG, info, 20, 50<<20, defaultAVIFQualityFactor) {
 		t.Fatal("original cache key ignores source pixel limit")
 	}
 }
@@ -263,7 +263,7 @@ func TestOriginalCacheKeyIncludesPixelLimit(t *testing.T) {
 func TestCacheKeyIncludesOutputLimit(t *testing.T) {
 	info := testFileInfo{sys: testStat{Dev: 1, Ino: 2, Ctim: 3}}
 	spec := requestSpec{sourceRelative: "source.jpg", operation: "fit", width: 100, height: 100, quality: 100}
-	if cacheKey(spec, formatJPEG, info, 40_000_000, 10) == cacheKey(spec, formatJPEG, info, 40_000_000, 20) {
+	if cacheKey(spec, formatJPEG, info, 40_000_000, 10, defaultAVIFQualityFactor) == cacheKey(spec, formatJPEG, info, 40_000_000, 20, defaultAVIFQualityFactor) {
 		t.Fatal("cache key ignores output byte limit")
 	}
 }
@@ -412,19 +412,22 @@ func TestCleanupRemovesExpiredAndOldestFiles(t *testing.T) {
 	}
 }
 
-func TestCacheKeysKeepWebPAndAVIFAndChangeJPEG(t *testing.T) {
+func TestCacheKeysRetireOldEncoderVariants(t *testing.T) {
 	_, source := testHandler(t)
 	info, err := os.Stat(source)
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The formula as it was before the white JPEG background.
+	// The formula before metadata stripping and AVIF quality scaling.
 	legacy := func(spec requestSpec, format outputFormat) string {
 		pixelLimit := int64(0)
 		if spec.operation == "original" {
 			pixelLimit = 40_000_000
 		}
 		data := fmt.Sprintf("%s\x00%s\x00%s\x00%d\x00%d\x00%s\x00%d\x00%d", cacheVersion, spec, format, info.Size(), info.ModTime().UnixNano(), sourceIdentity(info), pixelLimit, int64(50<<20))
+		if format == formatJPEG {
+			data += "\x00jpeg-bg-white"
+		}
 		sum := sha256.Sum256([]byte(data))
 		return hex.EncodeToString(sum[:])
 	}
@@ -434,14 +437,72 @@ func TestCacheKeysKeepWebPAndAVIFAndChangeJPEG(t *testing.T) {
 		{sourceRelative: "files/realty.jpg", operation: "fitstrict", width: 250, height: 250, quality: 100},
 		{sourceRelative: "files/realty.jpg", operation: "original", quality: 100},
 	} {
-		for _, format := range []outputFormat{formatWebP, formatAVIF} {
-			if got, want := cacheKey(spec, format, info, 40_000_000, 50<<20), legacy(spec, format); got != want {
-				t.Errorf("%s %s: key changed: %s != %s", spec, format, got, want)
+		for _, format := range []outputFormat{formatJPEG, formatWebP, formatAVIF} {
+			if cacheKey(spec, format, info, 40_000_000, 50<<20, defaultAVIFQualityFactor) == legacy(spec, format) {
+				t.Errorf("%s %s: key did not change", spec, format)
 			}
 		}
-		if got := cacheKey(spec, formatJPEG, info, 40_000_000, 50<<20); got == legacy(spec, formatJPEG) {
-			t.Errorf("%s jpg: key did not change", spec)
+		if cacheKey(spec, formatAVIF, info, 40_000_000, 50<<20, 0.7) == cacheKey(spec, formatAVIF, info, 40_000_000, 50<<20, 0.6) {
+			t.Errorf("%s avif: key ignores the quality factor", spec)
 		}
+		for _, format := range []outputFormat{formatJPEG, formatWebP} {
+			if cacheKey(spec, format, info, 40_000_000, 50<<20, 0.7) != cacheKey(spec, format, info, 40_000_000, 50<<20, 0.6) {
+				t.Errorf("%s %s: key depends on the AVIF factor", spec, format)
+			}
+		}
+	}
+}
+
+func TestParseAVIFQualityFactor(t *testing.T) {
+	for value, want := range map[string]float64{"": 0.7, " 0.6 ": 0.6, "1": 1} {
+		got, err := parseAVIFQualityFactor(value)
+		if err != nil || got != want {
+			t.Errorf("parseAVIFQualityFactor(%q) = %v, %v; want %v", value, got, err, want)
+		}
+	}
+	for _, value := range []string{"0", "-0.5", "1.5", "abc"} {
+		if _, err := parseAVIFQualityFactor(value); err == nil {
+			t.Errorf("parseAVIFQualityFactor(%q) accepted an invalid value", value)
+		}
+	}
+}
+
+func TestAVIFQuality(t *testing.T) {
+	for _, test := range []struct {
+		quality int
+		factor  float64
+		want    int
+	}{
+		{85, 0.7, 60}, {100, 0.7, 70}, {1, 0.7, 1}, {85, 1, 85}, {85, 0, 85},
+	} {
+		if got := avifQuality(test.quality, test.factor); got != test.want {
+			t.Errorf("avifQuality(%d, %v) = %d, want %d", test.quality, test.factor, got, test.want)
+		}
+	}
+}
+
+func TestAVIFTransformGetsScaledQuality(t *testing.T) {
+	h, _ := testHandler(t)
+	h.avifFactor = 0.7
+	got := map[outputFormat]int{}
+	var mu sync.Mutex
+	h.transform = func(_ context.Context, _, output string, spec requestSpec, format outputFormat) error {
+		mu.Lock()
+		got[format] = spec.quality
+		mu.Unlock()
+		return os.WriteFile(output, []byte("image"), 0644)
+	}
+	for _, accept := range []string{"image/avif", "image/webp", "image/jpeg"} {
+		request := httptest.NewRequest(http.MethodGet, "/images/files/realty-fill-10x10-q85.jpg", nil)
+		request.Header.Set("Accept", accept)
+		recorder := httptest.NewRecorder()
+		h.ServeHTTP(recorder, request)
+		if recorder.Code != http.StatusOK {
+			t.Fatalf("%s: status %d: %s", accept, recorder.Code, recorder.Body.String())
+		}
+	}
+	if got[formatAVIF] != 60 || got[formatWebP] != 85 || got[formatJPEG] != 85 {
+		t.Errorf("transform qualities = %v, want avif 60, webp 85, jpg 85", got)
 	}
 }
 
@@ -530,7 +591,7 @@ func TestDefaultQualityAppliesWithoutExplicitQ(t *testing.T) {
 	a, _ := h.parseRequest("/images/files/realty-fit-100x100.jpg")
 	b := a
 	b.quality = 100
-	if cacheKey(a, formatWebP, info, 1, 1) == cacheKey(b, formatWebP, info, 1, 1) {
+	if cacheKey(a, formatWebP, info, 1, 1, defaultAVIFQualityFactor) == cacheKey(b, formatWebP, info, 1, 1, defaultAVIFQualityFactor) {
 		t.Error("quality is not part of the cache key")
 	}
 }

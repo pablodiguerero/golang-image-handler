@@ -262,6 +262,20 @@ func parseDefaultQuality(value string) (int, error) {
 	return quality, nil
 }
 
+const defaultAVIFQualityFactor = 0.7
+
+func parseAVIFQualityFactor(value string) (float64, error) {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return defaultAVIFQualityFactor, nil
+	}
+	factor, err := strconv.ParseFloat(value, 64)
+	if err != nil || factor <= 0 || factor > 1 {
+		return 0, fmt.Errorf("APP_AVIF_QUALITY_FACTOR must be a number in (0, 1], got %q", value)
+	}
+	return factor, nil
+}
+
 // parseRequest parses the path and applies the per-deployment settings: the
 // variant allowlist and the default quality for URLs without -q.
 func (h *Handler) parseRequest(urlPath string) (requestSpec, error) {
