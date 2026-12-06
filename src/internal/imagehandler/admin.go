@@ -124,7 +124,7 @@ func (h *Handler) planAdminRequest(request adminRequest, formats []outputFormat)
 		}
 		result.Source = spec.sourceRelative
 		for _, format := range formats {
-			key := cacheKey(spec, format, info, h.maxSourcePixels, h.maxOutputBytes)
+			key := cacheKey(spec, format, info, h.maxSourcePixels, h.maxOutputBytes, h.avifFactor)
 			cachePath := filepath.Join(h.cache, cacheVersion, key[:2], key+"."+string(format))
 			result.Variants = append(result.Variants, adminVariant{
 				Format: string(format), Key: key, Cached: validCacheFile(cachePath),

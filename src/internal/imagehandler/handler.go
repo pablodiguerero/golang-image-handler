@@ -22,6 +22,8 @@ import (
 
 const cacheVersion = "v2"
 
+const encoderVersion = "keep-none-srgb"
+
 type transformFunc func(context.Context, string, string, requestSpec, outputFormat) error
 type sourcePixelsFunc func(context.Context, string) (int64, error)
 
@@ -57,6 +59,7 @@ type Handler struct {
 	adminWorkers    int
 	allowedSizes    map[string]bool // nil allows every variant
 	defaultQuality  int             // 0 means 100
+	avifFactor      float64         // 0 keeps the URL quality for AVIF
 	semaphore       chan struct{}
 	transform       transformFunc
 	sourcePixels    sourcePixelsFunc
@@ -125,6 +128,10 @@ func NewFromEnv() (*Handler, error) {
 	if err != nil {
 		return nil, err
 	}
+	avifFactor, err := parseAVIFQualityFactor(os.Getenv("APP_AVIF_QUALITY_FACTOR"))
+	if err != nil {
+		return nil, err
+	}
 	defaultQuality, err := parseDefaultQuality(os.Getenv("APP_DEFAULT_QUALITY"))
 	if err != nil {
 		return nil, err
@@ -150,6 +157,7 @@ func NewFromEnv() (*Handler, error) {
 		adminWorkers:    positiveEnvInt("APP_ADMIN_WARM_WORKERS", concurrency),
 		allowedSizes:    allowedSizes,
 		defaultQuality:  defaultQuality,
+		avifFactor:      avifFactor,
 		semaphore:       make(chan struct{}, concurrency),
 		transform:       transformImage,
 		sourcePixels:    vipsImagePixels,
@@ -247,7 +255,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	format := negotiateFormat(r.Header.Get("Accept"), h.allowAVIF, h.allowWebP)
-	key := cacheKey(spec, format, info, h.maxSourcePixels, h.maxOutputBytes)
+	key := cacheKey(spec, format, info, h.maxSourcePixels, h.maxOutputBytes, h.avifFactor)
 	cachePath := filepath.Join(h.cache, cacheVersion, key[:2], key+"."+string(format))
 	if !validCacheFile(cachePath) {
 		if err := h.ensureCached(r.Context(), key, cachePath, source, spec, format); err != nil {
@@ -306,7 +314,7 @@ func (h *Handler) source(relative string) (string, os.FileInfo, error) {
 	return resolved, info, nil
 }
 
-func cacheKey(spec requestSpec, format outputFormat, info os.FileInfo, maxSourcePixels, maxOutputBytes int64) string {
+func cacheKey(spec requestSpec, format outputFormat, info os.FileInfo, maxSourcePixels, maxOutputBytes int64, avifFactor float64) string {
 	pixelLimit := int64(0)
 	if spec.operation == "original" {
 		// Changing this limit must not keep serving a variant accepted under a
@@ -320,6 +328,11 @@ func cacheKey(spec requestSpec, format outputFormat, info os.FileInfo, maxSource
 		// JPEG variants are now flattened onto white instead of black. The marker
 		// retires the old cached JPEGs while WebP/AVIF keys stay unchanged.
 		data += "\x00jpeg-bg-white"
+	}
+	// Retires variants encoded with the source metadata and the unscaled AVIF quality.
+	data += "\x00" + encoderVersion
+	if format == formatAVIF {
+		data += fmt.Sprintf("\x00avif-factor-%g", avifFactor)
 	}
 	sum := sha256.Sum256([]byte(data))
 	return hex.EncodeToString(sum[:])
@@ -419,6 +432,9 @@ func (h *Handler) buildCached(ctx context.Context, target, source string, spec r
 		if pixels > h.maxSourcePixels {
 			return errSourcePixels
 		}
+	}
+	if format == formatAVIF {
+		spec.quality = avifQuality(spec.quality, h.avifFactor)
 	}
 	if err := h.transform(transformCtx, transformSource, output, spec, format); err != nil {
 		return err

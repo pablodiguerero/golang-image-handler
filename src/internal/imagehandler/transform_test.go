@@ -227,3 +227,65 @@ func TestVipsLoadsGIFAndTIFF(t *testing.T) {
 		}
 	}
 }
+
+// withExif inserts a minimal EXIF APP1 segment right after the JPEG SOI marker.
+func withExif(t *testing.T, jpegData []byte) []byte {
+	t.Helper()
+	if len(jpegData) < 2 || jpegData[0] != 0xFF || jpegData[1] != 0xD8 {
+		t.Fatal("not a JPEG")
+	}
+	payload := append([]byte("Exif\x00\x00"), []byte("II*\x00\x08\x00\x00\x00\x00\x00\x00\x00\x00\x00")...)
+	segment := []byte{0xFF, 0xE1, byte((len(payload) + 2) >> 8), byte(len(payload) + 2)}
+	segment = append(segment, payload...)
+	out := append([]byte{0xFF, 0xD8}, segment...)
+	return append(out, jpegData[2:]...)
+}
+
+func TestVipsStripsMetadata(t *testing.T) {
+	vipsAvailable(t)
+	root := t.TempDir()
+	plain := filepath.Join(root, "plain.png")
+	writePNG(t, plain, 40, 30, color.NRGBA{R: 30, G: 120, B: 200, A: 255})
+	// icc_transform embeds the output profile, giving a source with ICC and EXIF.
+	withProfile := filepath.Join(root, "profile.jpg")
+	if out, err := exec.Command("vips", "icc_transform", plain, withProfile, "srgb").CombinedOutput(); err != nil {
+		t.Fatalf("icc_transform: %v: %s", err, out)
+	}
+	data, err := os.ReadFile(withProfile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(data, []byte("ICC_PROFILE")) {
+		t.Fatal("test source has no ICC profile")
+	}
+	source := filepath.Join(root, "source.jpg")
+	if err := os.WriteFile(source, withExif(t, data), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, format := range []outputFormat{formatJPEG, formatWebP, formatAVIF} {
+		for _, operation := range []string{"fill", "fit", "fitstrict", "shrink"} {
+			output := filepath.Join(root, operation+"."+string(format))
+			content := runTransform(t, source, output, requestSpec{operation: operation, width: 20, height: 20, quality: 80}, format)
+			// AVIF always carries a tiny colr/nclx box; an ICC profile would be colr/prof or colr/rICC.
+			markers := map[outputFormat][]string{
+				formatJPEG: {"Exif\x00\x00", "ICC_PROFILE"},
+				formatWebP: {"EXIF", "ICCP"},
+				formatAVIF: {"Exif", "colrprof", "colrrICC"},
+			}[format]
+			for _, marker := range markers {
+				if bytes.Contains(content, []byte(marker)) {
+					t.Errorf("%s %s keeps %q metadata", operation, format, marker)
+				}
+			}
+		}
+	}
+
+	original := runTransform(t, source, filepath.Join(root, "original.jpg"), requestSpec{operation: "original", quality: 90}, formatJPEG)
+	if bytes.Contains(original, []byte("Exif\x00\x00")) {
+		t.Error("original keeps EXIF")
+	}
+	if !bytes.Contains(original, []byte("ICC_PROFILE")) {
+		t.Error("original lost its ICC profile")
+	}
+}
